@@ -233,19 +233,26 @@ def parse_args():
             CommonTests(args).identify_endpoints()
             sys.exit(0)
 
-        if args.module:
+        rest_swagger = (
+            args.module == "rest"
+            and (args.tests is None or "swagger" in args.tests)
+        )
+
+        if args.module and not rest_swagger:
             found_api, base_request = CommonTests(args).identify_api(args.module)
+        else:
+            found_api, base_request = None, None
 
         detected_url = args.url
         ptprint(" ", "TEXT")
         args.base_request = base_request
 
-        if args.module is not None and args.tests is not None:
+        if args.module is not None and not rest_swagger and args.tests is not None:
             temp_test = args.tests
             args.tests = None
             CommonTests(args, base_request).run()
             args.tests = temp_test
-        elif args.module is not None and args.tests is None:
+        elif args.module is not None and not rest_swagger and args.tests is None:
             CommonTests(args, base_request).run()
 
         # Adjust argv if no API module was specified
