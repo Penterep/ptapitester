@@ -940,7 +940,7 @@ class Swagger:
         return request.replace(f'"{PLACEHOLDER_TOKEN}"', PLACEHOLDER).replace(PLACEHOLDER_TOKEN, PLACEHOLDER)
 
     def convert(self) -> list:
-        source = self.args.swagger_file or self.args.url
+        source = self.args.swagger_file or self.args.swagger_url
         content = self._load_yaml_or_json(source)
 
         if not isinstance(content, dict) or not content:
