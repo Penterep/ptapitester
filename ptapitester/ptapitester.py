@@ -102,7 +102,7 @@ def get_help():
 
 
 def parse_args():
-    def check_url(url: str) -> str:
+    def check_url(url: str | None) -> str | None:
         """
         This method edits the provided URL.
 
@@ -117,7 +117,7 @@ def parse_args():
         :return: Edited URL
         """
 
-        if "http://" not in url and "https://" not in url:
+        if url and "http://" not in url and "https://" not in url:
             url = "http://" + url
 
         return url
@@ -206,9 +206,9 @@ def parse_args():
     for name, module in MODULES.items():
         module.module_args().add_subparser(name, subparsers)
     # Global options must be on each subparser too (subparser parses the remainder of argv)
-    for subp in subparsers.choices.values():
+    for name, subp in subparsers.choices.items():
         subp.add_argument("-j", "--json", action="store_true", help="use Penterep JSON output format")
-        subp.add_argument("-u", "--url", type=str, required=True)
+        subp.add_argument("-u", "--url", type=str, required=name != "rest")
         subp.add_argument("-vv", "--verbose", action="store_true")
         subp.add_argument("-br", "--base_request", default=None)
         subp.add_argument("-l", "--loud", default=False, action="store_true")
@@ -225,6 +225,18 @@ def parse_args():
             args.proxy = {"http": args.proxy, "https": args.proxy}
 
         args.url = check_url(args.url)
+        if args.url is None:
+            has_swagger_definition = args.module == "rest" and (
+                getattr(args, "swagger_file", None) or getattr(args, "swagger_url", None)
+            )
+            swagger_only = args.tests is None or all(test == "swagger" for test in args.tests)
+            if not has_swagger_definition or not swagger_only:
+                ptprinthelper.print_banner(SCRIPTNAME, __version__, args.json)
+                print(
+                    "\n\033[31m[✗]\033[0m Error: -u/--url is required unless using REST Swagger "
+                    "with a definition file or URL.\n"
+                )
+                sys.exit(2)
 
         # Detect API
         ptprinthelper.print_banner(SCRIPTNAME, __version__, args.json)
@@ -267,6 +279,8 @@ def parse_args():
 
         args = parser.parse_args(namespace=MODULES[args.module].module_args())
         args.url = detected_url
+        if args.url is None and args.tests is None:
+            args.tests = ["swagger"]
         if isinstance(args.headers, list):
             args.headers = {header.split(":")[0]: header.split(":")[1] for header in args.headers}
         args.base_request = base_request
