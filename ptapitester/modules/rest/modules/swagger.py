@@ -1020,6 +1020,7 @@ class Swagger:
         JSON format.
         """
         self.ptjsonlib.add_nodes(self.convert())
+        ptprint(f"{json.dumps(self.ptjsonlib.json_object, indent=4)}", "TEXT", not self.args.json)
 
 
 def run(args, ptjsonlib, helpers, http_client, common_tests, endpoints):
