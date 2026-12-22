@@ -976,7 +976,7 @@ class Swagger:
             endpoint_node: dict = self.ptjsonlib.create_node_object(
                 "webApiEndpoint",
                 parent=root["key"],
-                properties={"name": path}
+                properties={"name": path, "url": path}
             )
             nodes_list.append(endpoint_node)
 
