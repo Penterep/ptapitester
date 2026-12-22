@@ -8,7 +8,9 @@ Supported formats: Swagger 2.0, OpenAPI 3.0.x, 3.1.x and 3.2.x (Swagger 1.2 is r
 Arguments:
   --swagger-file (-sf)  path to the definition file
   --swagger-url (-su)   URL of the definition
-  --url (-u)            URL of the tested API, used for Host and the path prefix in the sample requests
+  --url (-u)            optional, URL of the tested API. Overrides the API URL from the definition (Host and path prefix
+                        of the sample requests). Without it the URL from the definition is used (Swagger 2.0: host + basePath,
+                        OpenAPI 3.x: servers), then the host of --swagger-url, then www.example.com
 
 Contains:
 - Swagger class to parse OpenAPI definition files
@@ -82,6 +84,7 @@ FORMAT_SAMPLES = {
 }
 
 DEFAULT_HOST = "www.example.com"
+DEFAULT_SCHEME = "https"
 MULTIPART_BOUNDARY = "----PtOpenApiBoundary7MA4YWxkTrZu0gW"
 CRLF = "\r\n"
 
@@ -625,11 +628,11 @@ class Swagger:
 
         for media_obj in content.values():
             schema = media_obj.get("schema", {}) if isinstance(media_obj, dict) else {}
-            properties = self._collect_properties(schema)
+            properties = self._child_properties(schema)
 
             if properties:
                 self._add_property_nodes(properties, method_node["key"], nodes_list, request_for,
-                                         "requestBody", None, seen_properties, self._collect_required(schema))
+                                         "requestBody", None, seen_properties, self._child_required(schema))
             elif not body_added:
                 body_added = True
                 self._add_input_node("body", description, schema, method_node["key"], nodes_list,
@@ -793,9 +796,9 @@ class Swagger:
                 return first["value"]
         return MISSING
 
-    def _server_parts(self, root: dict, path_item: dict, details: dict, source: str) -> tuple[str, str]:
+    def _server_parts(self, root: dict, path_item: dict, details: dict, source: str) -> tuple[str, str, str]:
         """
-        Returns (host, base path) for the sample request.
+        Returns (scheme, host, base path) of the API.
 
         - The URL of the tested API (`-u/--url`), if given: its host and path (e.g. https://www.example.com/api/v1)
         - Swagger 2.0: `host` and `basePath`
@@ -803,13 +806,24 @@ class Swagger:
           by their defaults
         If the definition gives no host (e.g. a relative server URL), the host of the definition's own URL is used,
         otherwise DEFAULT_HOST.
+
+        The scheme is the one of the URL above. If it has none: Swagger 2.0 `schemes` (https preferred), then the
+        scheme of the definition's own URL (what the Swagger 2.0 specification says too), then DEFAULT_SCHEME.
         """
+        source_scheme = urllib.parse.urlsplit(source).scheme if self._is_url(source) else ""
+        spec_scheme = ""
+        if self._version == "2.0":
+            schemes = [str(scheme).lower() for scheme in root.get("schemes") or []]
+            spec_scheme = "https" if "https" in schemes else (schemes[0] if schemes else "")
+        default_scheme = spec_scheme or source_scheme or DEFAULT_SCHEME
+
         api_url = getattr(self.args, "url", None)
         if api_url:
             parts = urllib.parse.urlsplit(api_url if "://" in api_url else "//" + api_url)
             if parts.netloc:
-                return parts.netloc, parts.path.rstrip("/")
+                return parts.scheme or default_scheme, parts.netloc, parts.path.rstrip("/")
 
+        scheme = ""
         if self._version == "2.0":
             host = str(root.get("host") or "")
             base_path = str(root.get("basePath") or "")
@@ -820,11 +834,19 @@ class Swagger:
             for var_name, var in (server.get("variables") or {}).items():
                 url = url.replace("{" + var_name + "}", str(var.get("default", "")) if isinstance(var, dict) else "")
             parts = urllib.parse.urlsplit(url)
-            host, base_path = parts.netloc, parts.path
+            scheme, host, base_path = parts.scheme, parts.netloc, parts.path
 
         if not host and self._is_url(source):
             host = urllib.parse.urlsplit(source).netloc
-        return host or DEFAULT_HOST, base_path.rstrip("/")
+        return scheme or default_scheme, host or DEFAULT_HOST, base_path.rstrip("/")
+
+    def _endpoint_url(self, path: str, path_item: dict, root: dict, source: str) -> str:
+        """
+        Full URL of an endpoint, e.g. https://www.example.com/api/v1/pet/{petId}. Path parameters are left as they are
+        in the definition. Servers set on a single operation are not considered, the endpoint is shared by all methods.
+        """
+        scheme, host, base_path = self._server_parts(root, path_item, {}, source)
+        return f"{scheme}://{host}{base_path}{path if path.startswith('/') else '/' + path}"
 
     def _shallow_lookup(self, root: dict, ref: str) -> dict:
         """Follows an internal $ref without resolving what is inside the target (cheap, used for responses)"""
@@ -990,7 +1012,7 @@ class Swagger:
 
             {...}
         """
-        host, base_path = self._server_parts(root, path_item, details, source)
+        _, host, base_path = self._server_parts(root, path_item, details, source)
 
         request_path = path
         query: list[str] = []
@@ -1078,7 +1100,7 @@ class Swagger:
             endpoint_node: dict = self.ptjsonlib.create_node_object(
                 "webApiEndpoint",
                 parent=root["key"],
-                properties={"name": path, "url": urllib.parse.urljoin(self.args.url, path)}
+                properties={"name": path, "url": self._endpoint_url(path, path_item, content, source)}
             )
             nodes_list.append(endpoint_node)
 
@@ -1109,12 +1131,13 @@ class Swagger:
                 for parameter in merged_params.values():
                     param_key = (parameter.get("name"), parameter.get("in"))
                     param_schema = self._parameter_schema(parameter)
-                    body_properties = self._collect_properties(param_schema) if parameter.get("in") == "body" else {}
+                    body_properties = self._child_properties(param_schema) if parameter.get("in") == "body" else {}
 
                     if body_properties:
                         # Swagger 2.0 body: like an OpenAPI 3.x requestBody, its properties are the inputs of the method
+                        # (no `body` node; for an array body these are the properties of its items)
                         self._add_property_nodes(body_properties, method_node["key"], nodes_list, request_for,
-                                                 "param", param_key, None, self._collect_required(param_schema))
+                                                 "param", param_key, None, self._child_required(param_schema))
                     else:
                         self._add_input_node(parameter.get("name"), parameter.get("description", ""), param_schema,
                                              method_node["key"], nodes_list, request_for,
