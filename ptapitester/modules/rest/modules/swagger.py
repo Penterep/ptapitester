@@ -5,6 +5,13 @@ This module parses an OpenAPI definitions file
 
 Supported formats: Swagger 2.0, OpenAPI 3.0.x, 3.1.x and 3.2.x (Swagger 1.2 is rejected)
 
+Arguments:
+  --swagger-file (-sf)  path to the definition file
+  --swagger-url (-su)   URL of the definition
+  --url (-u)            optional, URL of the tested API. Overrides the API URL from the definition (Host and path prefix
+                        of the sample requests). Without it the URL from the definition is used (Swagger 2.0: host + basePath,
+                        OpenAPI 3.x: servers), then the host of --swagger-url, then www.example.com
+
 Contains:
 - Swagger class to parse OpenAPI definition files
 - run() function as an entry point for running the test
@@ -31,16 +38,37 @@ HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "tra
 
 TYPE_MAP = {
     "integer": "Integer",
-    "number": "Number",
+    "number": "Float",
     "string": "String",
     "boolean": "Boolean",
     "array": "Array",
-    "object": "Object",
+    "object": "Json",
     "file": "File",
 }
 
 # Safety limit for expanding nested objects into child nodes
 MAX_EXPAND_DEPTH = 10
+
+NAME_TYPE_HINTS = [
+    (["captcha"], "Captcha"),
+    (["email", "mail", "e-mail"], "Email"),
+    (["phone", "mobile", "telefon"], "Phone"),
+    (["guid", "uuid"], "Guid"),
+    (["csrf", "csrftoken", "csrf-token", "csrf_token"], "CsrfToken"),
+    (["sid", "sessionid"], "SessionId"),
+    (["id_", "_id", "ID", "Id"], "Id"),
+    (["id", "count", "number"], "Integer"),
+    (["file", "upload", "attachment", "filename"], "Filename"),
+    (["secret", "token", "key", "api"], "Token"),
+    (["login", "username"], "Username"),
+    (["ipaddress", "ip-address", "ip_address"], "IpAddress"),
+    (["password", "pass"], "Password"),
+    (["is_", "has_", "bool", "enabled", "checked", "remember"], "Boolean"),
+    (["str", "string", "query"], "String"),
+    (["hash"], "Hash"),
+    (["ticket"], "Token"),
+    (["referer", "referrer", "url", "path", "backurl", "returnurl"], "Path"),
+]
 
 # `format` of a `type: string` schema -> webInputType
 STRING_FORMAT_MAP = {
@@ -77,6 +105,7 @@ FORMAT_SAMPLES = {
 }
 
 DEFAULT_HOST = "www.example.com"
+DEFAULT_SCHEME = "https"
 MULTIPART_BOUNDARY = "----PtOpenApiBoundary7MA4YWxkTrZu0gW"
 CRLF = "\r\n"
 
@@ -398,7 +427,19 @@ class Swagger:
                     return types.pop()
         return None
 
-    def _type_name(self, schema: dict) -> str | None:
+    @staticmethod
+    def _type_from_name(name: str) -> str | None:
+        """webInputType string for an input name according to NAME_TYPE_HINTS, None if no keyword is in the name"""
+        if not isinstance(name, str):
+            return None
+        lowered = name.lower()
+        for keywords, type_name in NAME_TYPE_HINTS:
+            for keyword in keywords:
+                if (keyword in name) if keyword != keyword.lower() else (keyword in lowered):
+                    return f"webInputType{type_name}"
+        return None
+
+    def _type_name(self, schema: dict, name: str | None = None) -> str | None:
         """Converts a schema into a webInputType string, None if the type cannot be determined"""
         raw_type = self._schema_type(schema)
         if raw_type is None:
@@ -409,8 +450,55 @@ class Swagger:
             if isinstance(string_format, str) and string_format.lower() in STRING_FORMAT_MAP:
                 return STRING_FORMAT_MAP[string_format.lower()]
 
+        # string / integer / number without a `format`: the name of the input can tell more (e.g. user_hash -> Hash)
+        if name and raw_type in ("string", "integer", "number") and not schema.get("format"):
+            hinted_type = self._type_from_name(name)
+            if hinted_type:
+                return hinted_type
+
         mapped = TYPE_MAP.get(raw_type)
         return f"webInputType{mapped}" if mapped else f"webInputType{raw_type.capitalize()}"
+
+    def _own_limitations(self, schema: dict) -> list[str]:
+        """Validation conditions written directly on a schema, e.g. ["enum: available, pending, sold", "minimum: 1"]"""
+        limits = []
+
+        enum = schema.get("enum")
+        if isinstance(enum, list) and enum:
+            limits.append("enum: " + ", ".join(self._scalar_str(value) for value in enum))
+
+        for bound, exclusive in (("minimum", "exclusiveMinimum"), ("maximum", "exclusiveMaximum")):
+            value, exclusive_value = schema.get(bound), schema.get(exclusive)
+            if exclusive_value is True and value is not None:  # Swagger 2.0 / OpenAPI 3.0: boolean flag next to the bound
+                limits.append(f"{exclusive}: {value}")
+                continue
+            if value is not None:
+                limits.append(f"{bound}: {value}")
+            if isinstance(exclusive_value, (int, float)) and not isinstance(exclusive_value, bool):  # 3.1: the bound itself
+                limits.append(f"{exclusive}: {exclusive_value}")
+
+        for key in ("minLength", "maxLength", "pattern", "minItems", "maxItems", "multipleOf"):
+            if key in schema:
+                limits.append(f"{key}: {self._scalar_str(schema[key])}")
+        if schema.get("uniqueItems") is True:
+            limits.append("uniqueItems: true")
+
+        return limits
+
+    def _limitations(self, schema: dict) -> str | None:
+        """
+        Validation conditions of an input as text for the `limitations` key, None if there are none.
+
+        For an array the conditions of its items are included, e.g. `enum: available, pending, sold` for an array of
+        enum strings. Several conditions are separated by "; ".
+        """
+        limits = []
+        while isinstance(schema, dict):
+            limits += self._own_limitations(schema)
+            if self._schema_type(schema) != "array":
+                break
+            schema = schema.get("items")
+        return "; ".join(limits) or None
 
     def _parameter_schema(self, parameter: dict) -> dict:
         """
@@ -446,7 +534,7 @@ class Swagger:
         str | None
             webInputType string or None if type cannot be determined
         """
-        return self._type_name(self._parameter_schema(parameter))
+        return self._type_name(self._parameter_schema(parameter), parameter.get("name"))
 
     def _collect_properties(self, schema: dict) -> dict:
         """
@@ -462,6 +550,31 @@ class Swagger:
                 for name, value in self._collect_properties(member).items():
                     properties.setdefault(name, value)
         return properties
+
+    def _collect_required(self, schema: dict) -> set:
+        """Names listed in `required` of an object schema, including the ones of its allOf members"""
+        if not isinstance(schema, dict):
+            return set()
+
+        required = schema.get("required")
+        names = {name for name in required if isinstance(name, str)} if isinstance(required, list) else set()
+        for member in schema.get("allOf") or []:
+            names |= self._collect_required(member)
+        return names
+
+    def _child_required(self, schema: dict) -> set:
+        """Required property names of the properties expanded below an input (see _child_properties)"""
+        raw_type = self._schema_type(schema)
+        if raw_type == "object":
+            return self._collect_required(schema)
+        if raw_type == "array" and isinstance(schema, dict):
+            return self._child_required(schema.get("items"))
+        return set()
+
+    @staticmethod
+    def _is_required(name: str, prop_schema: dict, required_names: set) -> bool:
+        """A property is required if the parent schema lists it in `required` (or it carries `required: true` itself)"""
+        return name in required_names or (isinstance(prop_schema, dict) and prop_schema.get("required") is True)
 
     def _child_properties(self, schema: dict) -> dict:
         """
@@ -480,7 +593,7 @@ class Swagger:
 
 
     def _add_input_node(self, name: str, description: str, schema: dict, parent_key: str, nodes_list: list,
-                        request_for=None, target: dict | None = None, depth: int = 0) -> dict:
+                        request_for=None, target: dict | None = None, depth: int = 0, required: bool = False) -> dict:
         """
         Creates a webInput node and, if the input is an object (or an array of objects), expands its properties as
         child webInput nodes (parent = this node), recursively.
@@ -494,8 +607,13 @@ class Swagger:
         properties = {
             "name": name,
             "description": description,
-            "webInputType": self._type_name(schema),
+            "webInputType": self._type_name(schema, name),
         }
+        limitations = self._limitations(schema)
+        if limitations:
+            properties["limitations"] = limitations
+        if required:
+            properties["isRequired"] = True
         if request_for and target:
             properties["webInputRequest"] = request_for(target)
 
@@ -503,13 +621,34 @@ class Swagger:
         nodes_list.append(node)
 
         if depth < MAX_EXPAND_DEPTH:
+            child_required = self._child_required(schema)
             for child_name, child_schema in self._child_properties(schema).items():
                 child_description = child_schema.get("description", "") if isinstance(child_schema, dict) else ""
                 child_target = {**target, "path": target["path"] + (child_name,)} if target else None
                 self._add_input_node(child_name, child_description, child_schema, node["key"], nodes_list,
-                                     request_for, child_target, depth + 1)
+                                     request_for, child_target, depth + 1,
+                                     self._is_required(child_name, child_schema, child_required))
 
         return node
+
+    def _add_property_nodes(self, properties: dict, parent_key: str, nodes_list: list, request_for, kind: str,
+                            key: tuple | None, seen: set | None = None, required_names: set | None = None) -> None:
+        """
+        Adds an input node for every property of a body schema (nested objects are expanded by _add_input_node).
+        `kind` and `key` say which part of the request the properties belong to (see _build_request).
+        `seen` makes properties that were already added (e.g. from another media type) be skipped.
+        `required_names` are the properties that the body schema lists in `required`.
+        """
+        for prop_name, prop_schema in properties.items():
+            if seen is not None:
+                if prop_name in seen:
+                    continue
+                seen.add(prop_name)
+
+            prop_description = prop_schema.get("description", "") if isinstance(prop_schema, dict) else ""
+            self._add_input_node(prop_name, prop_description, prop_schema, parent_key, nodes_list,
+                                 request_for, {"kind": kind, "key": key, "path": (prop_name,)},
+                                 required=self._is_required(prop_name, prop_schema, required_names or set()))
 
     def _process_request_body(self, request_body: dict, method_node: dict, nodes_list: list, request_for=None) -> None:
         """
@@ -528,21 +667,16 @@ class Swagger:
 
         for media_obj in content.values():
             schema = media_obj.get("schema", {}) if isinstance(media_obj, dict) else {}
-            properties = self._collect_properties(schema)
+            properties = self._child_properties(schema)
 
             if properties:
-                for prop_name, prop_schema in properties.items():
-                    if prop_name in seen_properties:
-                        continue
-                    seen_properties.add(prop_name)
-
-                    prop_description = prop_schema.get("description", "") if isinstance(prop_schema, dict) else ""
-                    self._add_input_node(prop_name, prop_description, prop_schema, method_node["key"], nodes_list,
-                                         request_for, {"kind": "requestBody", "key": None, "path": (prop_name,)})
+                self._add_property_nodes(properties, method_node["key"], nodes_list, request_for,
+                                         "requestBody", None, seen_properties, self._child_required(schema))
             elif not body_added:
                 body_added = True
                 self._add_input_node("body", description, schema, method_node["key"], nodes_list,
-                                     request_for, {"kind": "requestBody", "key": None, "path": ()})
+                                     request_for, {"kind": "requestBody", "key": None, "path": ()},
+                                     required=request_body.get("required") is True)
 
     def _iter_operations(self, path_item: dict):
         """
@@ -701,16 +835,34 @@ class Swagger:
                 return first["value"]
         return MISSING
 
-    def _server_parts(self, root: dict, path_item: dict, details: dict, source: str) -> tuple[str, str]:
+    def _server_parts(self, root: dict, path_item: dict, details: dict, source: str) -> tuple[str, str, str]:
         """
-        Returns (host, base path) for the sample request.
+        Returns (scheme, host, base path) of the API.
 
+        - The URL of the tested API (`-u/--url`), if given: its host and path (e.g. https://www.example.com/api/v1)
         - Swagger 2.0: `host` and `basePath`
         - OpenAPI 3.x: the first of `servers` (operation level, then path level, then root), with variables replaced
           by their defaults
         If the definition gives no host (e.g. a relative server URL), the host of the definition's own URL is used,
         otherwise DEFAULT_HOST.
+
+        The scheme is the one of the URL above. If it has none: Swagger 2.0 `schemes` (https preferred), then the
+        scheme of the definition's own URL (what the Swagger 2.0 specification says too), then DEFAULT_SCHEME.
         """
+        source_scheme = urllib.parse.urlsplit(source).scheme if self._is_url(source) else ""
+        spec_scheme = ""
+        if self._version == "2.0":
+            schemes = [str(scheme).lower() for scheme in root.get("schemes") or []]
+            spec_scheme = "https" if "https" in schemes else (schemes[0] if schemes else "")
+        default_scheme = spec_scheme or source_scheme or DEFAULT_SCHEME
+
+        api_url = getattr(self.args, "url", None)
+        if api_url:
+            parts = urllib.parse.urlsplit(api_url if "://" in api_url else "//" + api_url)
+            if parts.netloc:
+                return parts.scheme or default_scheme, parts.netloc, parts.path.rstrip("/")
+
+        scheme = ""
         if self._version == "2.0":
             host = str(root.get("host") or "")
             base_path = str(root.get("basePath") or "")
@@ -721,11 +873,19 @@ class Swagger:
             for var_name, var in (server.get("variables") or {}).items():
                 url = url.replace("{" + var_name + "}", str(var.get("default", "")) if isinstance(var, dict) else "")
             parts = urllib.parse.urlsplit(url)
-            host, base_path = parts.netloc, parts.path
+            scheme, host, base_path = parts.scheme, parts.netloc, parts.path
 
         if not host and self._is_url(source):
             host = urllib.parse.urlsplit(source).netloc
-        return host or DEFAULT_HOST, base_path.rstrip("/")
+        return scheme or default_scheme, host or DEFAULT_HOST, base_path.rstrip("/")
+
+    def _endpoint_url(self, path: str, path_item: dict, root: dict, source: str) -> str:
+        """
+        Full URL of an endpoint, e.g. https://www.example.com/api/v1/pet/{petId}. Path parameters are left as they are
+        in the definition. Servers set on a single operation are not considered, the endpoint is shared by all methods.
+        """
+        scheme, host, base_path = self._server_parts(root, path_item, {}, source)
+        return f"{scheme}://{host}{base_path}{path if path.startswith('/') else '/' + path}"
 
     def _shallow_lookup(self, root: dict, ref: str) -> dict:
         """Follows an internal $ref without resolving what is inside the target (cheap, used for responses)"""
@@ -891,7 +1051,7 @@ class Swagger:
 
             {...}
         """
-        host, base_path = self._server_parts(root, path_item, details, source)
+        _, host, base_path = self._server_parts(root, path_item, details, source)
 
         request_path = path
         query: list[str] = []
@@ -940,7 +1100,10 @@ class Swagger:
         return request.replace(f'"{PLACEHOLDER_TOKEN}"', PLACEHOLDER).replace(PLACEHOLDER_TOKEN, PLACEHOLDER)
 
     def convert(self) -> list:
-        source = self.args.swagger_file or self.args.swagger_url
+        source = getattr(self.args, "swagger_file", None) or getattr(self.args, "swagger_url", None)
+        if not source:
+            ptprint("Specify the definition with --swagger-file or --swagger-url", "ERROR", not self.args.json, indent=4)
+            return []
         content = self._load_yaml_or_json(source)
 
         if not isinstance(content, dict) or not content:
@@ -976,7 +1139,7 @@ class Swagger:
             endpoint_node: dict = self.ptjsonlib.create_node_object(
                 "webApiEndpoint",
                 parent=root["key"],
-                properties={"name": path}
+                properties={"name": path, "url": self._endpoint_url(path, path_item, content, source)}
             )
             nodes_list.append(endpoint_node)
 
@@ -1005,9 +1168,20 @@ class Swagger:
                 method_node["properties"]["webInputRequest"] = request_for()
 
                 for parameter in merged_params.values():
-                    self._add_input_node(parameter.get("name"), parameter.get("description", ""),
-                                         self._parameter_schema(parameter), method_node["key"], nodes_list, request_for,
-                                         {"kind": "param", "key": (parameter.get("name"), parameter.get("in")), "path": ()})
+                    param_key = (parameter.get("name"), parameter.get("in"))
+                    param_schema = self._parameter_schema(parameter)
+                    body_properties = self._child_properties(param_schema) if parameter.get("in") == "body" else {}
+
+                    if body_properties:
+                        # Swagger 2.0 body: like an OpenAPI 3.x requestBody, its properties are the inputs of the method
+                        # (no `body` node; for an array body these are the properties of its items)
+                        self._add_property_nodes(body_properties, method_node["key"], nodes_list, request_for,
+                                                 "param", param_key, None, self._child_required(param_schema))
+                    else:
+                        self._add_input_node(parameter.get("name"), parameter.get("description", ""), param_schema,
+                                             method_node["key"], nodes_list, request_for,
+                                             {"kind": "param", "key": param_key, "path": ()},
+                                             required=parameter.get("required") is True)
 
                 if request_body:
                     self._process_request_body(request_body, method_node, nodes_list, request_for)
@@ -1020,6 +1194,7 @@ class Swagger:
         JSON format.
         """
         self.ptjsonlib.add_nodes(self.convert())
+        ptprint(f"{json.dumps(self.ptjsonlib.json_object, indent=4)}", "TEXT", not self.args.json)
 
 
 def run(args, ptjsonlib, helpers, http_client, common_tests, endpoints):
