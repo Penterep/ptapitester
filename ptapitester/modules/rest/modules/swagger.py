@@ -49,6 +49,27 @@ TYPE_MAP = {
 # Safety limit for expanding nested objects into child nodes
 MAX_EXPAND_DEPTH = 10
 
+NAME_TYPE_HINTS = [
+    (["captcha"], "Captcha"),
+    (["email", "mail", "e-mail"], "Email"),
+    (["phone", "mobile", "telefon"], "Phone"),
+    (["guid", "uuid"], "Guid"),
+    (["csrf", "csrftoken", "csrf-token", "csrf_token"], "CsrfToken"),
+    (["sid", "sessionid"], "SessionId"),
+    (["id_", "_id", "ID", "Id"], "Id"),
+    (["id", "count", "number"], "Integer"),
+    (["file", "upload", "attachment", "filename"], "Filename"),
+    (["secret", "token", "key", "api"], "Token"),
+    (["login", "username"], "Username"),
+    (["ipaddress", "ip-address", "ip_address"], "IpAddress"),
+    (["password", "pass"], "Password"),
+    (["is_", "has_", "bool", "enabled", "checked", "remember"], "Boolean"),
+    (["str", "string", "query"], "String"),
+    (["hash"], "Hash"),
+    (["ticket"], "Token"),
+    (["referer", "referrer", "url", "path", "backurl", "returnurl"], "Path"),
+]
+
 # `format` of a `type: string` schema -> webInputType
 STRING_FORMAT_MAP = {
     "time": "webInputTypeTime",
@@ -406,7 +427,19 @@ class Swagger:
                     return types.pop()
         return None
 
-    def _type_name(self, schema: dict) -> str | None:
+    @staticmethod
+    def _type_from_name(name: str) -> str | None:
+        """webInputType string for an input name according to NAME_TYPE_HINTS, None if no keyword is in the name"""
+        if not isinstance(name, str):
+            return None
+        lowered = name.lower()
+        for keywords, type_name in NAME_TYPE_HINTS:
+            for keyword in keywords:
+                if (keyword in name) if keyword != keyword.lower() else (keyword in lowered):
+                    return f"webInputType{type_name}"
+        return None
+
+    def _type_name(self, schema: dict, name: str | None = None) -> str | None:
         """Converts a schema into a webInputType string, None if the type cannot be determined"""
         raw_type = self._schema_type(schema)
         if raw_type is None:
@@ -416,6 +449,12 @@ class Swagger:
             string_format = schema.get("format")
             if isinstance(string_format, str) and string_format.lower() in STRING_FORMAT_MAP:
                 return STRING_FORMAT_MAP[string_format.lower()]
+
+        # string / integer / number without a `format`: the name of the input can tell more (e.g. user_hash -> Hash)
+        if name and raw_type in ("string", "integer", "number") and not schema.get("format"):
+            hinted_type = self._type_from_name(name)
+            if hinted_type:
+                return hinted_type
 
         mapped = TYPE_MAP.get(raw_type)
         return f"webInputType{mapped}" if mapped else f"webInputType{raw_type.capitalize()}"
@@ -495,7 +534,7 @@ class Swagger:
         str | None
             webInputType string or None if type cannot be determined
         """
-        return self._type_name(self._parameter_schema(parameter))
+        return self._type_name(self._parameter_schema(parameter), parameter.get("name"))
 
     def _collect_properties(self, schema: dict) -> dict:
         """
@@ -568,7 +607,7 @@ class Swagger:
         properties = {
             "name": name,
             "description": description,
-            "webInputType": self._type_name(schema),
+            "webInputType": self._type_name(schema, name),
         }
         limitations = self._limitations(schema)
         if limitations:
